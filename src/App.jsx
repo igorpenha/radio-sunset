@@ -40,7 +40,7 @@ export default function App() {
   const [muted, setMuted] = useState(false)
   const [listeners, setListeners] = useState(0)
   const [bitrate, setBitrate] = useState('')
-  const [track, setTrack] = useState({ title: 'Ao Vivo', artist: 'Radio Sunset', album: '' })
+  const [track, setTrack] = useState({ title: 'Ao Vivo', artist: 'Radio Sunset', album: '', hasMetadata: false })
   const [cover, setCover] = useState(DEFAULT_COVER)
   const [palette, setPalette] = useState(DEFAULT_PALETTE)
   const [status, setStatus] = useState('offline')
@@ -166,6 +166,7 @@ export default function App() {
           title: parsedTitle || 'Ao Vivo',
           artist: parsedArtist || 'Radio Sunset',
           album: '',
+          hasMetadata: Boolean(rawTitle),
         }
         const metadataIdentity = `${metadata.artist}|${metadata.title}|${metadata.album}`
         const fallbackWindow = rawTitle ? '' : Math.floor(Date.now() / FALLBACK_LOOKUP_INTERVAL)

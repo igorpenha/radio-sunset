@@ -8,8 +8,8 @@ export default defineConfig({
     port: 5173,
     strictPort: false,
     proxy: {
-      '/stream.mp3': 'http://localhost:8000',
-      '/status-json.xsl': 'http://localhost:8000',
+      '/stream.mp3': 'http://127.0.0.1:8000',
+      '/status-json.xsl': 'http://127.0.0.1:8000',
     },
   },
 })

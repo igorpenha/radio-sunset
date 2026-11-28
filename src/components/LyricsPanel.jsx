@@ -2,7 +2,7 @@ import { Music2 } from 'lucide-react'
 import { useLyrics } from '../hooks/useLyrics.js'
 
 export default function LyricsPanel({ track, refreshToken }) {
-  const { text, status } = useLyrics(track, refreshToken)
+  const { text, status } = useLyrics(track.hasMetadata ? track : null, refreshToken)
 
   return (
     <section
