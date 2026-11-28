@@ -134,36 +134,38 @@ export default function App() {
       if (force) setMetadataRefreshing(true)
       try {
         const res = await fetch(STATUS_JSON_URL, { signal: controller.signal, cache: 'no-store' })
-        if (!res.ok) throw new Error(`Radio status request failed: ${res.status}`)
+        const contentType = res.headers.get('content-type') || ''
+        if (!res.ok) throw new Error(`Radio metadata request failed: HTTP ${res.status}`)
         const data = await res.json()
         window.clearTimeout(timeoutId)
         if (!active || requestId !== metadataRequestIdRef.current) return
 
-        let src = data?.icestats?.source
+        const rawSource = data?.icestats?.source ?? null
+        console.debug('[radio] Icecast metadata response', {
+          httpStatus: res.status,
+          contentType,
+          source: rawSource,
+        })
+        let src = rawSource
         if (Array.isArray(src)) src = src.find(s => s.listenurl?.includes('/stream.mp3')) || src[0]
 
         if (src) {
-          setStatus('online')
           if (src.listeners !== undefined) setListeners(src.listeners)
-          if (src.bitrate) setBitrate(src.bitrate + 'kbps ' + (src.server_type || '').toUpperCase())
+          setBitrate(src.bitrate ? src.bitrate + 'kbps ' + (src.server_type || '').toUpperCase() : '')
         } else {
-          setStatus('offline')
+          setListeners(0)
+          setBitrate('')
         }
 
         const rawTitle = [src?.title, src?.yp_currently_playing]
           .find(value => typeof value === 'string' && value.trim())
           ?.trim() || ''
-        const sourceArtist = typeof src?.artist === 'string' ? src.artist.trim() : ''
-        const sourceAlbum = typeof src?.album === 'string' ? src.album.trim() : ''
-        const { artist: parsedArtist, track: parsedTitle } = rawTitle
-          ? parseTitle(rawTitle, sourceArtist)
-          : { artist: sourceArtist || 'Radio Sunset', track: `Ao Vivo · ${sourceArtist || 'Radio Sunset'}` }
-        const hasArtistMetadata = Boolean(sourceArtist || parsedArtist)
-        const canUseCatalogArtist = Boolean(rawTitle && !hasArtistMetadata)
+        const { artist: parsedArtist, track: parsedTitle } = parseTitle(rawTitle)
+        const canUseCatalogArtist = Boolean(rawTitle && !parsedArtist)
         const metadata = {
-          title: parsedTitle || `Ao Vivo · ${parsedArtist || 'Radio Sunset'}`,
+          title: parsedTitle || 'Ao Vivo',
           artist: parsedArtist || 'Radio Sunset',
-          album: sourceAlbum,
+          album: '',
         }
         const metadataIdentity = `${metadata.artist}|${metadata.title}|${metadata.album}`
         const fallbackWindow = rawTitle ? '' : Math.floor(Date.now() / FALLBACK_LOOKUP_INTERVAL)
@@ -173,10 +175,7 @@ export default function App() {
         const shouldRefreshTrack = metadataChanged || force
 
         if (!rawTitle && metadataChanged) {
-          console.info('Icecast track metadata is missing; showing the live fallback.', {
-            artist: sourceArtist || null,
-            album: sourceAlbum || null,
-          })
+          console.info('Icecast track metadata is missing; showing the live fallback.')
         }
 
         if (shouldRefreshTrack) {
@@ -188,30 +187,31 @@ export default function App() {
           if (force || (!rawTitle && metadataChanged)) {
             setLyricsRefreshToken(value => value + 1)
           }
-          const searchTerm = [rawTitle, sourceArtist, sourceAlbum].filter(Boolean).join(' ') || 'Radio Sunset'
-          const result = await fetchTrackInfo(searchTerm)
-          if (!active || requestId !== metadataRequestIdRef.current || lastTitleRef.current !== metadataKey) return
-          if (result) {
-            const resolved = {
-              ...metadata,
-              artist: canUseCatalogArtist ? result.artist || metadata.artist : metadata.artist,
-              album: metadata.album || result.album,
-            }
-            setTrack(resolved)
-            setCover(result.cover)
-            if ('mediaSession' in navigator) {
-              navigator.mediaSession.metadata = new MediaMetadata({
-                title: resolved.title,
-                artist: resolved.artist,
-                album: resolved.album || 'Radio Sunset',
-                artwork: [{ src: result.cover, sizes: '600x600', type: 'image/jpeg' }],
-              })
+          if (rawTitle) {
+            const result = await fetchTrackInfo(rawTitle)
+            if (!active || requestId !== metadataRequestIdRef.current || lastTitleRef.current !== metadataKey) return
+            if (result) {
+              const resolved = {
+                ...metadata,
+                artist: canUseCatalogArtist ? result.artist || metadata.artist : metadata.artist,
+                album: result.album,
+              }
+              setTrack(resolved)
+              setCover(result.cover)
+              if ('mediaSession' in navigator) {
+                navigator.mediaSession.metadata = new MediaMetadata({
+                  title: resolved.title,
+                  artist: resolved.artist,
+                  album: resolved.album || 'Radio Sunset',
+                  artwork: [{ src: result.cover, sizes: '600x600', type: 'image/jpeg' }],
+                })
+              }
             }
           }
         }
       } catch (error) {
         if (active && error.name !== 'AbortError' && requestId === metadataRequestIdRef.current) {
-          setStatus('offline')
+          console.warn('[radio] Icecast metadata poll failed; playback status unchanged.', error)
         }
       } finally {
         window.clearTimeout(timeoutId)
