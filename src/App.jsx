@@ -6,6 +6,7 @@ import { extractAlbumPalette } from './utils/extractAlbumPalette.js'
 
 const { STREAM_URL, STATUS_JSON_URL, POLLING_INTERVAL, DEFAULT_COVER } = radioConfig
 const DEFAULT_PALETTE = { accent: '#FF4FA3', secondary: '#00F0FF', tertiary: '#8B3DFF' }
+const STATUS_FETCH_TIMEOUT = 5000
 
 function parseTitle(raw, sourceArtist = '') {
   if (!raw) return { artist: sourceArtist, track: '' }
@@ -94,19 +95,25 @@ export default function App() {
 
   useEffect(() => {
     let timer
-    const poll = async () => {
-      const statusRequest = fetch(STATUS_JSON_URL)
-        .then(async (res) => {
-          if (!res.ok) throw new Error(`Radio status request failed: ${res.status}`)
-          const data = await res.json()
-          let src = data?.icestats?.source
-          if (Array.isArray(src)) src = src.find(s => s.listenurl?.includes('/stream.mp3')) || src[0]
-          return src || null
-        })
-        .catch(() => null)
+    let active = true
+    let polling = false
+    let activeController = null
 
+    const poll = async () => {
+      if (polling) return
+
+      polling = true
+      const controller = new AbortController()
+      activeController = controller
+      const timeoutId = window.setTimeout(() => controller.abort(), STATUS_FETCH_TIMEOUT)
       try {
-        const [src, localTitle] = await Promise.all([statusRequest, fetchLocalTrackTitle()])
+        const res = await fetch(STATUS_JSON_URL, { signal: controller.signal })
+        if (!res.ok) throw new Error(`Radio status request failed: ${res.status}`)
+        const data = await res.json()
+        let src = data?.icestats?.source
+        if (Array.isArray(src)) src = src.find(s => s.listenurl?.includes('/stream.mp3')) || src[0]
+        if (!active) return
+
         if (src) {
           setStatus('online')
           if (src.listeners !== undefined) setListeners(src.listeners)
@@ -115,7 +122,7 @@ export default function App() {
           setStatus('offline')
         }
 
-        const rawTitle = localTitle || src?.title || src?.yp_currently_playing || ''
+        const rawTitle = src?.title || src?.yp_currently_playing || ''
         if (!rawTitle) {
           if (lastTitleRef.current !== '__no_metadata__') {
             lastTitleRef.current = '__no_metadata__'
@@ -126,11 +133,11 @@ export default function App() {
           return
         }
 
-        const { artist: parsedArtist, track: parsedTitle } = parseTitle(rawTitle, localTitle ? '' : src?.artist || '')
+        const { artist: parsedArtist, track: parsedTitle } = parseTitle(rawTitle, src?.artist || '')
         const metadata = {
           title: parsedTitle,
           artist: parsedArtist || 'Artista não informado',
-          album: localTitle ? '' : src?.album || '',
+          album: src?.album || '',
         }
         const metadataKey = `${metadata.artist}|${metadata.title}|${metadata.album}`
         if (metadataKey !== lastTitleRef.current) {
@@ -157,10 +164,20 @@ export default function App() {
             }
           }
         }
-      } catch { setStatus('offline') }
+      } catch {
+        if (active) setStatus('offline')
+      } finally {
+        window.clearTimeout(timeoutId)
+        if (activeController === controller) activeController = null
+        polling = false
+      }
     }
     poll(); timer = setInterval(poll, POLLING_INTERVAL)
-    return () => clearInterval(timer)
+    return () => {
+      active = false
+      clearInterval(timer)
+      activeController?.abort()
+    }
   }, [])
 
   async function fetchTrackInfo(artist, title) {
@@ -176,14 +193,6 @@ export default function App() {
         cover: item.artworkUrl100 ? item.artworkUrl100.replace('100x100bb', '600x600bb') : DEFAULT_COVER,
       }
     } catch { return null }
-  }
-
-  async function fetchLocalTrackTitle() {
-    try {
-      const res = await fetch(`/tocando.txt?t=${Date.now()}`, { cache: 'no-store' })
-      if (!res.ok) return ''
-      return (await res.text()).replace(/^\uFEFF/, '').trim()
-    } catch { return '' }
   }
 
   useEffect(() => {
