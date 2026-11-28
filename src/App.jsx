@@ -362,6 +362,16 @@ export default function App() {
           <button onClick={() => { navigator.clipboard?.writeText(window.location.href); setCopied(true); setTimeout(() => setCopied(false), 2000) }} className="text-white/70 hover:text-white">{copied ? <Check size={20} /> : <Share2 size={20} />}</button>
         </div>
         <canvas ref={canvasRef} className="audio-visualizer" />
+        <div className="py-2 text-center text-xs text-white/70">
+          <a
+            href="https://www.instagram.com/igorppenha/"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="transition-colors hover:text-[#00F0FF]"
+          >
+            Desenvolvido por igorppenha
+          </a>
+        </div>
       </footer>
     </div>
   )
