@@ -7,12 +7,30 @@ import { extractAlbumPalette } from './utils/extractAlbumPalette.js'
 const { STREAM_URL, STATUS_JSON_URL, POLLING_INTERVAL, DEFAULT_COVER } = radioConfig
 const DEFAULT_PALETTE = { accent: '#FF4FA3', secondary: '#00F0FF', tertiary: '#8B3DFF' }
 const STATUS_FETCH_TIMEOUT = 5000
+const FALLBACK_LOOKUP_INTERVAL = 30_000
 
 function parseTitle(raw, sourceArtist = '') {
   if (!raw) return { artist: sourceArtist, track: '' }
   const parts = raw.split(' - ')
   if (parts.length >= 2) return { artist: sourceArtist || parts[0].trim(), track: parts.slice(1).join(' - ').trim() }
   return { artist: sourceArtist, track: raw.trim() }
+}
+
+async function fetchTrackInfo(searchTerm) {
+  try {
+    const res = await fetch(`https://itunes.apple.com/search?term=${encodeURIComponent(searchTerm)}&media=music&limit=1`)
+    if (!res.ok) return null
+    const data = await res.json()
+    const item = data?.results?.[0]
+    if (!item) return null
+    return {
+      artist: item.artistName || '',
+      album: item.collectionName || '',
+      cover: item.artworkUrl100 ? item.artworkUrl100.replace('100x100bb', '600x600bb') : DEFAULT_COVER,
+    }
+  } catch {
+    return null
+  }
 }
 
 export default function App() {
@@ -27,6 +45,8 @@ export default function App() {
   const [palette, setPalette] = useState(DEFAULT_PALETTE)
   const [status, setStatus] = useState('offline')
   const [copied, setCopied] = useState(false)
+  const [metadataRefreshing, setMetadataRefreshing] = useState(false)
+  const [lyricsRefreshToken, setLyricsRefreshToken] = useState(0)
   const canvasRef = useRef(null)
   const ambientRef = useRef(null)
   const ambientIntensityRef = useRef(0)
@@ -34,6 +54,9 @@ export default function App() {
   const audioCtxRef = useRef(null)
   const analyserRef = useRef(null)
   const lastTitleRef = useRef('')
+  const lastMetadataIdentityRef = useRef('')
+  const metadataRefreshRef = useRef(null)
+  const metadataRequestIdRef = useRef(0)
 
   useEffect(() => {
     let active = true
@@ -99,20 +122,25 @@ export default function App() {
     let polling = false
     let activeController = null
 
-    const poll = async () => {
-      if (polling) return
+    const poll = async (force = false) => {
+      if (polling && !force) return
+      if (polling) activeController?.abort()
 
       polling = true
+      const requestId = ++metadataRequestIdRef.current
       const controller = new AbortController()
       activeController = controller
       const timeoutId = window.setTimeout(() => controller.abort(), STATUS_FETCH_TIMEOUT)
+      if (force) setMetadataRefreshing(true)
       try {
-        const res = await fetch(STATUS_JSON_URL, { signal: controller.signal })
+        const res = await fetch(STATUS_JSON_URL, { signal: controller.signal, cache: 'no-store' })
         if (!res.ok) throw new Error(`Radio status request failed: ${res.status}`)
         const data = await res.json()
+        window.clearTimeout(timeoutId)
+        if (!active || requestId !== metadataRequestIdRef.current) return
+
         let src = data?.icestats?.source
         if (Array.isArray(src)) src = src.find(s => s.listenurl?.includes('/stream.mp3')) || src[0]
-        if (!active) return
 
         if (src) {
           setStatus('online')
@@ -131,31 +159,42 @@ export default function App() {
           ? parseTitle(rawTitle, sourceArtist)
           : { artist: sourceArtist || 'Radio Sunset', track: `Ao Vivo · ${sourceArtist || 'Radio Sunset'}` }
         const hasArtistMetadata = Boolean(sourceArtist || parsedArtist)
+        const canUseCatalogArtist = Boolean(rawTitle && !hasArtistMetadata)
         const metadata = {
           title: parsedTitle || `Ao Vivo · ${parsedArtist || 'Radio Sunset'}`,
           artist: parsedArtist || 'Radio Sunset',
           album: sourceAlbum,
         }
-        const metadataKey = `${metadata.artist}|${metadata.title}|${metadata.album}`
-        const searchTerm = [rawTitle, sourceArtist, sourceAlbum].filter(Boolean).join(' ')
-        if (!rawTitle && lastTitleRef.current !== metadataKey) {
+        const metadataIdentity = `${metadata.artist}|${metadata.title}|${metadata.album}`
+        const fallbackWindow = rawTitle ? '' : Math.floor(Date.now() / FALLBACK_LOOKUP_INTERVAL)
+        const metadataKey = `${metadataIdentity}|${fallbackWindow}`
+        const metadataChanged = metadataKey !== lastTitleRef.current
+        const trackChanged = metadataIdentity !== lastMetadataIdentityRef.current
+        const shouldRefreshTrack = metadataChanged || force
+
+        if (!rawTitle && metadataChanged) {
           console.info('Icecast track metadata is missing; showing the live fallback.', {
             artist: sourceArtist || null,
             album: sourceAlbum || null,
           })
         }
 
-        if (metadataKey !== lastTitleRef.current) {
+        if (shouldRefreshTrack) {
           lastTitleRef.current = metadataKey
+          lastMetadataIdentityRef.current = metadataIdentity
           setTrack(metadata)
-          setCover(DEFAULT_COVER)
+          if (trackChanged) setCover(DEFAULT_COVER)
           if (!rawTitle && 'mediaSession' in navigator) navigator.mediaSession.metadata = null
-          const result = searchTerm ? await fetchTrackInfo(searchTerm) : null
-          if (lastTitleRef.current !== metadataKey) return
+          if (force || (!rawTitle && metadataChanged)) {
+            setLyricsRefreshToken(value => value + 1)
+          }
+          const searchTerm = [rawTitle, sourceArtist, sourceAlbum].filter(Boolean).join(' ') || 'Radio Sunset'
+          const result = await fetchTrackInfo(searchTerm)
+          if (!active || requestId !== metadataRequestIdRef.current || lastTitleRef.current !== metadataKey) return
           if (result) {
             const resolved = {
               ...metadata,
-              artist: hasArtistMetadata ? metadata.artist : result.artist || metadata.artist,
+              artist: canUseCatalogArtist ? result.artist || metadata.artist : metadata.artist,
               album: metadata.album || result.album,
             }
             setTrack(resolved)
@@ -170,36 +209,30 @@ export default function App() {
             }
           }
         }
-      } catch {
-        if (active) setStatus('offline')
+      } catch (error) {
+        if (active && error.name !== 'AbortError' && requestId === metadataRequestIdRef.current) {
+          setStatus('offline')
+        }
       } finally {
         window.clearTimeout(timeoutId)
-        if (activeController === controller) activeController = null
-        polling = false
+        if (activeController === controller) {
+          activeController = null
+          polling = false
+          if (force) setMetadataRefreshing(false)
+        }
       }
     }
+    metadataRefreshRef.current = () => poll(true)
     poll(); timer = setInterval(poll, POLLING_INTERVAL)
     return () => {
       active = false
       clearInterval(timer)
-      activeController?.abort()
+      const controller = activeController
+      activeController = null
+      controller?.abort()
+      if (metadataRefreshRef.current) metadataRefreshRef.current = null
     }
   }, [])
-
-  async function fetchTrackInfo(searchTerm) {
-    try {
-      const res = await fetch(`https://itunes.apple.com/search?term=${encodeURIComponent(searchTerm)}&media=music&limit=1`)
-      if (!res.ok) return null
-      const data = await res.json()
-      const item = data?.results?.[0]
-      if (!item) return null
-      return {
-        artist: item.artistName || '',
-        album: item.collectionName || '',
-        cover: item.artworkUrl100 ? item.artworkUrl100.replace('100x100bb', '600x600bb') : DEFAULT_COVER,
-      }
-    } catch { return null }
-  }
 
   useEffect(() => {
     const c = canvasRef.current
@@ -352,7 +385,7 @@ export default function App() {
           </div>
         </section>
 
-        <LyricsPanel track={track} />
+        <LyricsPanel track={track} refreshToken={lyricsRefreshToken} />
       </main>
 
       <footer className="relative z-10 glass glass-chrome">
@@ -364,7 +397,23 @@ export default function App() {
           <button onClick={() => playing ? pause() : play()} disabled={loading} className="w-14 h-14 rounded-full flex items-center justify-center text-white shadow-lg disabled:opacity-60" style={{ background: 'linear-gradient(135deg,#FF4FA3,#FF8A5B)' }}>
             {loading ? <Loader2 size={24} className="animate-spin" /> : playing ? <Pause size={24} /> : <Play size={24} />}
           </button>
-          <button onClick={reconnect} className="text-white/70 hover:text-white"><RefreshCw size={20} /></button>
+          <button
+            onClick={reconnect}
+            className="text-white/70 hover:text-white"
+            aria-label="Reconectar áudio"
+            title="Reconectar áudio"
+          >
+            <RefreshCw size={20} />
+          </button>
+          <button
+            onClick={() => metadataRefreshRef.current?.()}
+            disabled={metadataRefreshing}
+            className="text-white/70 hover:text-white disabled:opacity-60"
+            aria-label="Atualizar metadados"
+            title="Atualizar metadados"
+          >
+            <RefreshCw size={18} className={metadataRefreshing ? 'animate-spin' : ''} />
+          </button>
           <button onClick={() => { navigator.clipboard?.writeText(window.location.href); setCopied(true); setTimeout(() => setCopied(false), 2000) }} className="text-white/70 hover:text-white">{copied ? <Check size={20} /> : <Share2 size={20} />}</button>
         </div>
         <canvas ref={canvasRef} className="audio-visualizer" />

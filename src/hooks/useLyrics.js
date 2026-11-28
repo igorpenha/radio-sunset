@@ -8,19 +8,21 @@ function cleanSyncedLyrics(lyrics) {
     .join('\n')
 }
 
-export function useLyrics(track) {
+export function useLyrics(track, refreshToken = 0) {
   const [loadedLyrics, setLoadedLyrics] = useState(null)
-  const title = track.title?.trim()
-  const artist = track.artist?.trim()
-  const lookupKey = `${artist || ''}|${title || ''}`
-  const unavailableTrack = !title || !artist || title === 'Ao Vivo' || title === 'Metadados indisponíveis'
+  const title = track?.title?.trim() || ''
+  const artist = track?.artist?.trim() || ''
+  const lookupKey = `${artist}|${title}|${refreshToken}`
+  const hasLookupTerms = Boolean(title || artist)
 
   useEffect(() => {
     const controller = new AbortController()
 
-    if (unavailableTrack) return () => controller.abort()
+    if (!hasLookupTerms) return () => controller.abort()
 
-    const params = new URLSearchParams({ artist, track_name: title })
+    const params = new URLSearchParams()
+    if (artist) params.set('artist', artist)
+    if (title) params.set('track_name', title)
     fetch(`https://lrclib.net/api/search?${params}`, { signal: controller.signal })
       .then(async response => {
         if (!response.ok) throw new Error(`LRCLIB request failed: ${response.status}`)
@@ -50,9 +52,9 @@ export function useLyrics(track) {
       })
 
     return () => controller.abort()
-  }, [lookupKey, title, artist, unavailableTrack])
+  }, [lookupKey, title, artist, hasLookupTerms])
 
-  const lyrics = unavailableTrack
+  const lyrics = !hasLookupTerms
     ? { text: '', status: 'unavailable' }
     : loadedLyrics?.key === lookupKey
       ? loadedLyrics
