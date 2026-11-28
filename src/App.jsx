@@ -300,7 +300,6 @@ export default function App() {
         <div className="ambient-background__shade" />
       </div>
       <div className="noise-overlay" aria-hidden="true" />
-      <div style={{ position: 'fixed', inset: 0, pointerEvents: 'none', zIndex: 0, opacity: 0.15, background: "url(\"data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 800 600'><g fill='%23000'><path d='M50 600 L60 100 Q62 60 70 40 L75 100 L80 600 Z'/><path d='M60 40 Q20 0 0 20 Q40 30 60 40 Z'/><path d='M70 40 Q110 0 140 20 Q90 30 70 40 Z'/></g></svg>\") center/cover" }} />
 
       <header className="relative z-10 glass glass-chrome flex items-center justify-between px-6 py-3">
         <div className="flex items-center gap-4">
