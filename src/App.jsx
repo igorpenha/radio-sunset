@@ -122,34 +122,40 @@ export default function App() {
           setStatus('offline')
         }
 
-        const rawTitle = src?.title || src?.yp_currently_playing || ''
-        if (!rawTitle) {
-          if (lastTitleRef.current !== '__no_metadata__') {
-            lastTitleRef.current = '__no_metadata__'
-            setTrack({ title: 'Metadados indisponíveis', artist: 'A transmissão não informa faixa ou artista', album: '' })
-            setCover(DEFAULT_COVER)
-            if ('mediaSession' in navigator) navigator.mediaSession.metadata = null
-          }
-          return
-        }
-
-        const { artist: parsedArtist, track: parsedTitle } = parseTitle(rawTitle, src?.artist || '')
+        const rawTitle = [src?.title, src?.yp_currently_playing]
+          .find(value => typeof value === 'string' && value.trim())
+          ?.trim() || ''
+        const sourceArtist = typeof src?.artist === 'string' ? src.artist.trim() : ''
+        const sourceAlbum = typeof src?.album === 'string' ? src.album.trim() : ''
+        const { artist: parsedArtist, track: parsedTitle } = rawTitle
+          ? parseTitle(rawTitle, sourceArtist)
+          : { artist: sourceArtist || 'Radio Sunset', track: `Ao Vivo · ${sourceArtist || 'Radio Sunset'}` }
+        const hasArtistMetadata = Boolean(sourceArtist || parsedArtist)
         const metadata = {
-          title: parsedTitle,
-          artist: parsedArtist || 'Artista não informado',
-          album: src?.album || '',
+          title: parsedTitle || `Ao Vivo · ${parsedArtist || 'Radio Sunset'}`,
+          artist: parsedArtist || 'Radio Sunset',
+          album: sourceAlbum,
         }
         const metadataKey = `${metadata.artist}|${metadata.title}|${metadata.album}`
+        const searchTerm = [rawTitle, sourceArtist, sourceAlbum].filter(Boolean).join(' ')
+        if (!rawTitle && lastTitleRef.current !== metadataKey) {
+          console.info('Icecast track metadata is missing; showing the live fallback.', {
+            artist: sourceArtist || null,
+            album: sourceAlbum || null,
+          })
+        }
+
         if (metadataKey !== lastTitleRef.current) {
           lastTitleRef.current = metadataKey
           setTrack(metadata)
           setCover(DEFAULT_COVER)
-          const result = await fetchTrackInfo(metadata.artist, metadata.title)
+          if (!rawTitle && 'mediaSession' in navigator) navigator.mediaSession.metadata = null
+          const result = searchTerm ? await fetchTrackInfo(searchTerm) : null
           if (lastTitleRef.current !== metadataKey) return
           if (result) {
             const resolved = {
               ...metadata,
-              artist: metadata.artist === 'Artista não informado' ? result.artist : metadata.artist,
+              artist: hasArtistMetadata ? metadata.artist : result.artist || metadata.artist,
               album: metadata.album || result.album,
             }
             setTrack(resolved)
@@ -180,15 +186,15 @@ export default function App() {
     }
   }, [])
 
-  async function fetchTrackInfo(artist, title) {
+  async function fetchTrackInfo(searchTerm) {
     try {
-      const res = await fetch(`https://itunes.apple.com/search?term=${encodeURIComponent(artist + ' ' + title)}&media=music&limit=1`)
+      const res = await fetch(`https://itunes.apple.com/search?term=${encodeURIComponent(searchTerm)}&media=music&limit=1`)
       if (!res.ok) return null
       const data = await res.json()
       const item = data?.results?.[0]
       if (!item) return null
       return {
-        artist: item.artistName || artist,
+        artist: item.artistName || '',
         album: item.collectionName || '',
         cover: item.artworkUrl100 ? item.artworkUrl100.replace('100x100bb', '600x600bb') : DEFAULT_COVER,
       }
