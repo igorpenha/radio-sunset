@@ -5,15 +5,45 @@ import LyricsPanel from './components/LyricsPanel.jsx'
 import { extractAlbumPalette } from './utils/extractAlbumPalette.js'
 
 const { STREAM_URL, STATUS_JSON_URL, POLLING_INTERVAL, DEFAULT_COVER } = radioConfig
-const DEFAULT_PALETTE = { accent: '#FF4FA3', secondary: '#00F0FF', tertiary: '#8B3DFF' }
-const STATUS_FETCH_TIMEOUT = 5000
+const DEFAULT_PALETTE = {
+  accent: 'var(--color-sunset-pink)',
+  secondary: 'var(--color-neon-blue)',
+  tertiary: 'var(--color-electric-violet)',
+}
+const STATUS_FETCH_TIMEOUT = 8000
+const LOCAL_TRACK_TIMEOUT = 3000
 const FALLBACK_LOOKUP_INTERVAL = 30_000
+
+function cleanMetadataText(value) {
+  return typeof value === 'string' ? value.trim() : ''
+}
 
 function parseTitle(raw, sourceArtist = '') {
   if (!raw) return { artist: sourceArtist, track: '' }
   const parts = raw.split(' - ')
   if (parts.length >= 2) return { artist: sourceArtist || parts[0].trim(), track: parts.slice(1).join(' - ').trim() }
   return { artist: sourceArtist, track: raw.trim() }
+}
+
+function getSourceTitle(source) {
+  const artist = cleanMetadataText(source?.artist)
+  const isGeneric = value => /^(?:radio sunset|ao vivo|live|radio sunset\s*-\s*(?:ao vivo|live))$/i.test(value)
+  const withArtist = value => {
+    const title = cleanMetadataText(value)
+    if (!title || isGeneric(title) || !artist || title.toLowerCase().startsWith(`${artist.toLowerCase()} -`)) return title
+    return `${artist} - ${title}`
+  }
+  const candidates = [
+    withArtist(source?.title),
+    withArtist(source?.yp_currently_playing),
+    withArtist(source?.song),
+    withArtist(source?.track),
+    withArtist(source?.['icy-title']),
+    cleanMetadataText(source?.['icy-description']),
+    cleanMetadataText(source?.['icy-name']),
+  ]
+
+  return candidates.find(value => value && !isGeneric(value)) || ''
 }
 
 async function fetchTrackInfo(searchTerm) {
@@ -41,12 +71,14 @@ export default function App() {
   const [listeners, setListeners] = useState(0)
   const [bitrate, setBitrate] = useState('')
   const [track, setTrack] = useState({ title: 'Ao Vivo', artist: 'Radio Sunset', album: '', hasMetadata: false })
+  const [marqueeDistance, setMarqueeDistance] = useState(0)
   const [cover, setCover] = useState(DEFAULT_COVER)
   const [palette, setPalette] = useState(DEFAULT_PALETTE)
   const [status, setStatus] = useState('offline')
   const [copied, setCopied] = useState(false)
   const [metadataRefreshing, setMetadataRefreshing] = useState(false)
   const [lyricsRefreshToken, setLyricsRefreshToken] = useState(0)
+  const trackTitleRef = useRef(null)
   const canvasRef = useRef(null)
   const ambientRef = useRef(null)
   const ambientIntensityRef = useRef(0)
@@ -70,6 +102,23 @@ export default function App() {
       })
     return () => { active = false }
   }, [cover])
+
+  useEffect(() => {
+    const titleElement = trackTitleRef.current
+    const titleText = titleElement?.firstElementChild
+    if (!titleElement || !titleText) return
+
+    const updateMarqueeDistance = () => {
+      const nextDistance = Math.max(0, Math.ceil(titleText.scrollWidth - titleElement.clientWidth))
+      setMarqueeDistance(current => current === nextDistance ? current : nextDistance)
+    }
+
+    const resizeObserver = new ResizeObserver(updateMarqueeDistance)
+    resizeObserver.observe(titleElement)
+    updateMarqueeDistance()
+
+    return () => resizeObserver.disconnect()
+  }, [track.title])
 
   useEffect(() => {
     const audio = new Audio()
@@ -121,8 +170,9 @@ export default function App() {
     let active = true
     let polling = false
     let activeController = null
+    let retryTimer = null
 
-    const poll = async (force = false) => {
+    const poll = async (force = false, retry = false) => {
       if (polling && !force) return
       if (polling) activeController?.abort()
 
@@ -130,24 +180,45 @@ export default function App() {
       const requestId = ++metadataRequestIdRef.current
       const controller = new AbortController()
       activeController = controller
-      const timeoutId = window.setTimeout(() => controller.abort(), STATUS_FETCH_TIMEOUT)
-      if (force) setMetadataRefreshing(true)
+      let statusTimedOut = false
+      let statusRequestFailed = false
+      const timeoutId = window.setTimeout(() => {
+        statusTimedOut = true
+        controller.abort()
+      }, STATUS_FETCH_TIMEOUT)
+      if (force && !retry) setMetadataRefreshing(true)
       try {
-        const res = await fetch(STATUS_JSON_URL, { signal: controller.signal, cache: 'no-store' })
-        const contentType = res.headers.get('content-type') || ''
-        if (!res.ok) throw new Error(`Radio metadata request failed: HTTP ${res.status}`)
-        const data = await res.json()
+        let data = null
+        try {
+          const res = await fetch(STATUS_JSON_URL, { signal: controller.signal, cache: 'no-store' })
+          if (!res.ok) throw new Error(`Radio metadata request failed: HTTP ${res.status}`)
+          data = await res.json()
+          if (retryTimer !== null) {
+            window.clearTimeout(retryTimer)
+            retryTimer = null
+          }
+        } catch (error) {
+          if (!active || requestId !== metadataRequestIdRef.current) return
+          statusRequestFailed = true
+          if (error.name !== 'AbortError' || statusTimedOut) {
+            console.warn(
+              '[radio] Icecast metadata request failed; trying local track fallback.',
+              statusTimedOut ? new Error('Icecast metadata request timed out.') : error,
+            )
+          }
+        }
+
         window.clearTimeout(timeoutId)
         if (!active || requestId !== metadataRequestIdRef.current) return
 
         const rawSource = data?.icestats?.source ?? null
-        console.debug('[radio] Icecast metadata response', {
-          httpStatus: res.status,
-          contentType,
-          source: rawSource,
-        })
         let src = rawSource
-        if (Array.isArray(src)) src = src.find(s => s.listenurl?.includes('/stream.mp3')) || src[0]
+        if (Array.isArray(src)) {
+          src = src.find(source => {
+            const listenurl = cleanMetadataText(source?.listenurl).toLowerCase()
+            return listenurl.includes('/stream') || listenurl.includes('/live')
+          }) || src.find(Boolean) || null
+        }
 
         if (src) {
           if (src.listeners !== undefined) setListeners(src.listeners)
@@ -157,25 +228,52 @@ export default function App() {
           setBitrate('')
         }
 
-        const rawTitle = [src?.title, src?.yp_currently_playing]
-          .find(value => typeof value === 'string' && value.trim())
-          ?.trim() || ''
-        const { artist: parsedArtist, track: parsedTitle } = parseTitle(rawTitle)
-        const canUseCatalogArtist = Boolean(rawTitle && !parsedArtist)
+        const rawTitle = getSourceTitle(src)
+        let finalRawTitle = rawTitle
+        if (!finalRawTitle) {
+          const fallbackController = new AbortController()
+          let fallbackTimedOut = false
+          const fallbackTimeoutId = window.setTimeout(() => {
+            fallbackTimedOut = true
+            fallbackController.abort()
+          }, LOCAL_TRACK_TIMEOUT)
+          try {
+            const txtRes = await fetch('/tocando.txt', {
+              cache: 'no-store',
+              signal: fallbackController.signal,
+            })
+            if (!txtRes.ok) throw new Error(`Local track metadata request failed: HTTP ${txtRes.status}`)
+            const text = await txtRes.text()
+            finalRawTitle = text.replace(/^\uFEFF/, '').trim()
+          } catch (error) {
+            if (active && requestId === metadataRequestIdRef.current && (error.name !== 'AbortError' || fallbackTimedOut)) {
+              console.warn(
+                '[radio] Local track fallback failed.',
+                fallbackTimedOut ? new Error('Local track metadata request timed out.') : error,
+              )
+            }
+          } finally {
+            window.clearTimeout(fallbackTimeoutId)
+          }
+        }
+        if (!active || requestId !== metadataRequestIdRef.current) return
+
+        const { artist: parsedArtist, track: parsedTitle } = parseTitle(finalRawTitle)
+        const canUseCatalogArtist = Boolean(finalRawTitle && !parsedArtist)
         const metadata = {
           title: parsedTitle || 'Ao Vivo',
           artist: parsedArtist || 'Radio Sunset',
           album: '',
-          hasMetadata: Boolean(rawTitle),
+          hasMetadata: Boolean(finalRawTitle),
         }
         const metadataIdentity = `${metadata.artist}|${metadata.title}|${metadata.album}`
-        const fallbackWindow = rawTitle ? '' : Math.floor(Date.now() / FALLBACK_LOOKUP_INTERVAL)
+        const fallbackWindow = finalRawTitle ? '' : Math.floor(Date.now() / FALLBACK_LOOKUP_INTERVAL)
         const metadataKey = `${metadataIdentity}|${fallbackWindow}`
         const metadataChanged = metadataKey !== lastTitleRef.current
         const trackChanged = metadataIdentity !== lastMetadataIdentityRef.current
-        const shouldRefreshTrack = metadataChanged || force
+        const shouldRefreshTrack = metadataChanged || (force && !retry)
 
-        if (!rawTitle && metadataChanged) {
+        if (!finalRawTitle && metadataChanged) {
           console.info('Icecast track metadata is missing; showing the live fallback.')
         }
 
@@ -184,12 +282,12 @@ export default function App() {
           lastMetadataIdentityRef.current = metadataIdentity
           setTrack(metadata)
           if (trackChanged) setCover(DEFAULT_COVER)
-          if (!rawTitle && 'mediaSession' in navigator) navigator.mediaSession.metadata = null
-          if (force || (!rawTitle && metadataChanged)) {
+          if (!finalRawTitle && 'mediaSession' in navigator) navigator.mediaSession.metadata = null
+          if ((force && !retry) || (!finalRawTitle && metadataChanged)) {
             setLyricsRefreshToken(value => value + 1)
           }
-          if (rawTitle) {
-            const result = await fetchTrackInfo(rawTitle)
+          if (finalRawTitle) {
+            const result = await fetchTrackInfo(finalRawTitle)
             if (!active || requestId !== metadataRequestIdRef.current || lastTitleRef.current !== metadataKey) return
             if (result) {
               const resolved = {
@@ -219,7 +317,13 @@ export default function App() {
         if (activeController === controller) {
           activeController = null
           polling = false
-          if (force) setMetadataRefreshing(false)
+          if (force && !retry) setMetadataRefreshing(false)
+        }
+        if (statusRequestFailed && !force && active && requestId === metadataRequestIdRef.current && retryTimer === null) {
+          retryTimer = window.setTimeout(() => {
+            retryTimer = null
+            if (active) poll(true, true)
+          }, 2000)
         }
       }
     }
@@ -228,6 +332,7 @@ export default function App() {
     return () => {
       active = false
       clearInterval(timer)
+      if (retryTimer !== null) window.clearTimeout(retryTimer)
       const controller = activeController
       activeController = null
       controller?.abort()
@@ -239,6 +344,10 @@ export default function App() {
     const c = canvasRef.current
     if (!c) return
     const ctx = c.getContext('2d')
+    const themeColors = getComputedStyle(c)
+    const waveStartColor = themeColors.getPropertyValue('--color-neon-cyan').trim() || '#00FFFF'
+    const waveEndColor = themeColors.getPropertyValue('--color-magenta').trim() || '#FF00FF'
+    const waveGlowColor = themeColors.getPropertyValue('--color-sunset-pink').trim() || '#FF4FA3'
     let raf
     const resize = () => {
       const pixelRatio = window.devicePixelRatio || 1
@@ -270,8 +379,8 @@ export default function App() {
         ambientRef.current.style.setProperty('--smoke-opacity', (0.16 + smoothedIntensity * 0.22).toFixed(3))
       }
       const gradient = ctx.createLinearGradient(0, 0, c.width, 0)
-      gradient.addColorStop(0, '#00F0FF')
-      gradient.addColorStop(1, '#FF4FA3')
+      gradient.addColorStop(0, waveStartColor)
+      gradient.addColorStop(1, waveEndColor)
       const points = Math.max(128, Math.ceil(c.width / 8))
       const time = Date.now() / 350
 
@@ -307,7 +416,7 @@ export default function App() {
         ctx.globalAlpha = opacity
         ctx.fillStyle = gradient
         ctx.shadowBlur = opacity > 0.5 ? 14 : 4
-        ctx.shadowColor = '#FF4FA3'
+        ctx.shadowColor = waveGlowColor
         ctx.fill()
       }
 
@@ -349,38 +458,53 @@ export default function App() {
         <div className="ambient-background__shade" />
       </div>
       <div className="noise-overlay" aria-hidden="true" />
+      <div className="space-grid" aria-hidden="true" />
+      <div className="scanlines" aria-hidden="true" />
 
-      <header className="relative z-10 glass glass-chrome flex items-center justify-between px-6 py-3">
-        <div className="flex items-center gap-4">
-          <h1 className="font-display text-2xl tracking-tight text-white" style={{ textShadow: '2px 2px 0 #000' }}>
-            RADIO <span className="font-script text-3xl" style={{ color: '#FF4FA3', textShadow: '0 0 12px #FF4FA3, 0 0 24px #FF8A5B' }}>Sunset</span>
+      <header className="radio-header relative z-10 glass glass-chrome flex items-center justify-between px-6 py-3">
+        <div className="radio-brand flex items-center gap-4">
+          <span className="radio-brand__mark" aria-hidden="true" />
+          <h1 className="radio-brand__title font-display text-2xl tracking-tight text-white glitch-text" data-text="RADIO SUNSET" aria-label="Radio Sunset">
+            RADIO SUNSET
           </h1>
-          <span className="flex items-center gap-1.5 text-xs font-bold text-white px-2.5 py-1 rounded-full" style={{ background: 'linear-gradient(90deg,#FF4FA3,#FF8A5B)' }}>
-            <span className="live-dot w-2 h-2 rounded-full bg-white inline-block" /> AO VIVO
+          <span className="live-badge flex items-center gap-1.5 text-xs font-bold px-2.5 py-1 rounded-full">
+            <span className="live-badge__dot live-dot w-2 h-2 rounded-full inline-block" aria-hidden="true" /> AO VIVO
           </span>
         </div>
-        <div className="flex items-center gap-6 text-sm">
-          <div className="flex items-center gap-2">
-            <span className="w-2 h-2 rounded-full live-dot" style={{ background: '#00F0FF' }} />
-            <span className="text-white/80">{listeners.toLocaleString()} ouvintes</span>
+        <div className="radio-stats flex items-center gap-6 text-sm">
+          <div className="stat-chip flex items-center gap-2">
+            <span className="stat-chip__dot w-2 h-2 rounded-full live-dot" aria-hidden="true" />
+            <span>{listeners.toLocaleString()} ouvintes</span>
           </div>
-          {bitrate && <span className="hidden md:inline text-white/50">{bitrate}</span>}
-          <span className="text-xs px-2 py-0.5 rounded-full" style={{ background: status === 'online' ? 'rgba(0,240,255,0.2)' : 'rgba(255,79,163,0.2)', color: status === 'online' ? '#00F0FF' : '#FF4FA3' }}>{status === 'online' ? 'Online' : 'Offline'}</span>
+          {bitrate && <span className="stat-chip hidden md:inline-flex">{bitrate}</span>}
+          <span className={`status-chip status-chip--${status} text-xs px-2 py-0.5 rounded-full`} role="status">
+            {status === 'online' ? 'Online' : 'Offline'}
+          </span>
         </div>
       </header>
 
-      <main className="relative z-10 flex-1 min-h-0 grid grid-cols-1 md:grid-cols-[minmax(0,1fr)_minmax(0,1fr)] gap-4 p-4 overflow-hidden">
-        <section className="glass rounded-2xl p-6 flex flex-col items-center justify-center gap-4 overflow-hidden">
-          <div className="relative">
-            <div className="absolute inset-0 rounded-2xl blur-2xl opacity-60" style={{ background: `linear-gradient(135deg,${palette.accent},${palette.secondary})` }} />
-            <img src={cover} alt="cover" className="album-cover relative rounded-2xl object-cover shadow-2xl" />
+      <main className="radio-main relative z-10 flex-1 min-h-0 grid grid-cols-1 md:grid-cols-[minmax(0,1fr)_minmax(0,1fr)] gap-4 p-4 overflow-hidden">
+        <section className="track-card glass rounded-2xl p-6 flex flex-col items-center justify-center gap-4 overflow-hidden">
+          <div className="album-art-frame">
+            <div className="album-art-frame__glow" style={{ background: `linear-gradient(135deg,${palette.accent},${palette.secondary})` }} />
+            <img
+              src={cover}
+              alt={track.hasMetadata ? `Capa de ${track.title} por ${track.artist}` : 'Capa padrão da Radio Sunset'}
+              className="album-cover relative rounded-2xl object-cover shadow-2xl"
+            />
+            <span className="album-art-frame__ring" aria-hidden="true" />
           </div>
-          <div className="text-center w-full">
-            <div className="w-full">
-              <h2 className="font-display text-2xl track-title">{track.title}</h2>
-            </div>
-            <p className="text-white/70 mt-1">{track.artist}</p>
-            <span className="inline-block mt-2 text-xs px-3 py-1 rounded-full font-semibold" style={{ background: 'rgba(139,61,255,0.3)', border: '1px solid #8B3DFF', color: '#c4a0ff' }}>
+          <div className="track-info text-center w-full">
+            <h2
+              ref={trackTitleRef}
+              className={`track-title font-display text-2xl${marqueeDistance ? ' track-title--overflow' : ''}`}
+              style={{ '--marquee-offset': `-${marqueeDistance}px` }}
+              title={track.title}
+            >
+              <span className="track-title__text">{track.title}</span>
+            </h2>
+            <p className="track-artist text-white/70 mt-1">{track.artist}</p>
+            <span className="track-album-chip inline-block mt-2 text-xs px-3 py-1 rounded-full font-semibold">
               {track.album || (track.title === 'Metadados indisponíveis' ? 'Ao Vivo · sem metadados' : 'Ao Vivo')}
             </span>
           </div>
@@ -389,18 +513,38 @@ export default function App() {
         <LyricsPanel track={track} refreshToken={lyricsRefreshToken} />
       </main>
 
-      <footer className="relative z-10 glass glass-chrome">
-        <div className="flex items-center justify-center gap-6 py-3 px-4">
-          <button onClick={() => setMuted(!muted)} className="text-white/70 hover:text-white">
+      <footer className="radio-footer relative z-10 glass glass-chrome">
+        <div className="radio-controls flex items-center justify-center gap-6 py-3 px-4">
+          <button
+            onClick={() => setMuted(!muted)}
+            className="control-button text-white/70 hover:text-white"
+            aria-label={muted ? 'Ativar som' : 'Silenciar'}
+            title={muted ? 'Ativar som' : 'Silenciar'}
+          >
             {muted ? <VolumeX size={20} /> : <Volume2 size={20} />}
           </button>
-          <input type="range" min="0" max="1" step="0.01" value={muted ? 0 : volume} onChange={e => { setVolume(+e.target.value); setMuted(false) }} className="w-24 accent-pink-500" />
-          <button onClick={() => playing ? pause() : play()} disabled={loading} className="w-14 h-14 rounded-full flex items-center justify-center text-white shadow-lg disabled:opacity-60" style={{ background: 'linear-gradient(135deg,#FF4FA3,#FF8A5B)' }}>
+          <input
+            type="range"
+            min="0"
+            max="1"
+            step="0.01"
+            value={muted ? 0 : volume}
+            onChange={e => { setVolume(+e.target.value); setMuted(false) }}
+            className="volume-control w-24"
+            aria-label="Volume"
+          />
+          <button
+            onClick={() => playing ? pause() : play()}
+            disabled={loading}
+            className="control-button play-button w-14 h-14 rounded-full flex items-center justify-center text-white shadow-lg disabled:opacity-60"
+            aria-label={loading ? 'Carregando áudio' : playing ? 'Pausar rádio' : 'Tocar rádio'}
+            title={loading ? 'Carregando áudio' : playing ? 'Pausar rádio' : 'Tocar rádio'}
+          >
             {loading ? <Loader2 size={24} className="animate-spin" /> : playing ? <Pause size={24} /> : <Play size={24} />}
           </button>
           <button
             onClick={reconnect}
-            className="text-white/70 hover:text-white"
+            className="control-button text-white/70 hover:text-white"
             aria-label="Reconectar áudio"
             title="Reconectar áudio"
           >
@@ -409,13 +553,20 @@ export default function App() {
           <button
             onClick={() => metadataRefreshRef.current?.()}
             disabled={metadataRefreshing}
-            className="text-white/70 hover:text-white disabled:opacity-60"
+            className="control-button text-white/70 hover:text-white disabled:opacity-60"
             aria-label="Atualizar metadados"
             title="Atualizar metadados"
           >
             <RefreshCw size={18} className={metadataRefreshing ? 'animate-spin' : ''} />
           </button>
-          <button onClick={() => { navigator.clipboard?.writeText(window.location.href); setCopied(true); setTimeout(() => setCopied(false), 2000) }} className="text-white/70 hover:text-white">{copied ? <Check size={20} /> : <Share2 size={20} />}</button>
+          <button
+            onClick={() => { navigator.clipboard?.writeText(window.location.href); setCopied(true); setTimeout(() => setCopied(false), 2000) }}
+            className="control-button text-white/70 hover:text-white"
+            aria-label={copied ? 'Link copiado' : 'Compartilhar rádio'}
+            title={copied ? 'Link copiado' : 'Compartilhar rádio'}
+          >
+            {copied ? <Check size={20} /> : <Share2 size={20} />}
+          </button>
         </div>
         <canvas ref={canvasRef} className="audio-visualizer" />
         <div className="py-2 text-center text-xs text-white/70">
