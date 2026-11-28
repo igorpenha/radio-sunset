@@ -1,0 +1,360 @@
+import { useState, useRef, useEffect, useCallback } from 'react'
+import { Play, Pause, Volume2, VolumeX, RefreshCw, Share2, Loader2, Check } from 'lucide-react'
+import { radioConfig } from './config/radioConfig.js'
+import LyricsPanel from './components/LyricsPanel.jsx'
+import { extractAlbumPalette } from './utils/extractAlbumPalette.js'
+
+const { STREAM_URL, STATUS_JSON_URL, POLLING_INTERVAL, DEFAULT_COVER } = radioConfig
+const DEFAULT_PALETTE = { accent: '#FF4FA3', secondary: '#00F0FF', tertiary: '#8B3DFF' }
+
+function parseTitle(raw, sourceArtist = '') {
+  if (!raw) return { artist: sourceArtist, track: '' }
+  const parts = raw.split(' - ')
+  if (parts.length >= 2) return { artist: sourceArtist || parts[0].trim(), track: parts.slice(1).join(' - ').trim() }
+  return { artist: sourceArtist, track: raw.trim() }
+}
+
+export default function App() {
+  const [playing, setPlaying] = useState(false)
+  const [loading, setLoading] = useState(false)
+  const [volume, setVolume] = useState(() => parseFloat(localStorage.getItem('rs_vol') ?? '0.7'))
+  const [muted, setMuted] = useState(false)
+  const [listeners, setListeners] = useState(0)
+  const [bitrate, setBitrate] = useState('')
+  const [track, setTrack] = useState({ title: 'Ao Vivo', artist: 'Radio Sunset', album: '' })
+  const [cover, setCover] = useState(DEFAULT_COVER)
+  const [palette, setPalette] = useState(DEFAULT_PALETTE)
+  const [status, setStatus] = useState('offline')
+  const [copied, setCopied] = useState(false)
+  const canvasRef = useRef(null)
+  const ambientRef = useRef(null)
+  const ambientIntensityRef = useRef(0)
+  const audioRef = useRef(null)
+  const audioCtxRef = useRef(null)
+  const analyserRef = useRef(null)
+  const lastTitleRef = useRef('')
+
+  useEffect(() => {
+    let active = true
+    extractAlbumPalette(cover || DEFAULT_COVER)
+      .then(nextPalette => {
+        if (active) setPalette(nextPalette)
+      })
+      .catch(error => {
+        console.error('Unable to extract album colors:', error)
+        if (active) setPalette(DEFAULT_PALETTE)
+      })
+    return () => { active = false }
+  }, [cover])
+
+  useEffect(() => {
+    const audio = new Audio()
+    audio.crossOrigin = 'anonymous'
+    audio.preload = 'none'
+    audioRef.current = audio
+    audio.addEventListener('play', () => { setPlaying(true); setLoading(false); setStatus('online') })
+    audio.addEventListener('pause', () => setPlaying(false))
+    audio.addEventListener('waiting', () => setLoading(true))
+    audio.addEventListener('canplay', () => setLoading(false))
+    audio.addEventListener('error', () => { setStatus('offline'); setLoading(false) })
+    audio.addEventListener('stalled', () => setStatus('offline'))
+    return () => { audio.pause(); audio.src = '' }
+  }, [])
+
+  useEffect(() => {
+    if (audioRef.current) audioRef.current.volume = muted ? 0 : volume
+    localStorage.setItem('rs_vol', String(volume))
+  }, [volume, muted])
+
+  const setupAnalyser = useCallback(() => {
+    if (audioCtxRef.current) return
+    try {
+      const ctx = new (window.AudioContext || window.webkitAudioContext)()
+      const analyser = ctx.createAnalyser()
+      analyser.fftSize = 256
+      const source = ctx.createMediaElementSource(audioRef.current)
+      source.connect(analyser); analyser.connect(ctx.destination)
+      audioCtxRef.current = ctx; analyserRef.current = analyser
+    } catch (e) { console.warn(e) }
+  }, [])
+
+  const play = useCallback(async () => {
+    const audio = audioRef.current
+    if (!audio) return
+    setLoading(true); setupAnalyser()
+    if (audioCtxRef.current?.state === 'suspended') await audioCtxRef.current.resume()
+    audio.src = STREAM_URL + '?t=' + Date.now()
+    try { await audio.play() } catch (e) { console.error(e); setLoading(false) }
+  }, [setupAnalyser])
+
+  const pause = useCallback(() => audioRef.current?.pause(), [])
+  const reconnect = useCallback(() => {
+    if (playing) { audioRef.current.src = STREAM_URL + '?t=' + Date.now(); audioRef.current.play().catch(() => {}) }
+  }, [playing])
+
+  useEffect(() => {
+    let timer
+    const poll = async () => {
+      const statusRequest = fetch(STATUS_JSON_URL)
+        .then(async (res) => {
+          if (!res.ok) throw new Error(`Radio status request failed: ${res.status}`)
+          const data = await res.json()
+          let src = data?.icestats?.source
+          if (Array.isArray(src)) src = src.find(s => s.listenurl?.includes('/stream.mp3')) || src[0]
+          return src || null
+        })
+        .catch(() => null)
+
+      try {
+        const [src, localTitle] = await Promise.all([statusRequest, fetchLocalTrackTitle()])
+        if (src) {
+          setStatus('online')
+          if (src.listeners !== undefined) setListeners(src.listeners)
+          if (src.bitrate) setBitrate(src.bitrate + 'kbps ' + (src.server_type || '').toUpperCase())
+        } else {
+          setStatus('offline')
+        }
+
+        const rawTitle = localTitle || src?.title || src?.yp_currently_playing || ''
+        if (!rawTitle) {
+          if (lastTitleRef.current !== '__no_metadata__') {
+            lastTitleRef.current = '__no_metadata__'
+            setTrack({ title: 'Metadados indisponíveis', artist: 'A transmissão não informa faixa ou artista', album: '' })
+            setCover(DEFAULT_COVER)
+            if ('mediaSession' in navigator) navigator.mediaSession.metadata = null
+          }
+          return
+        }
+
+        const { artist: parsedArtist, track: parsedTitle } = parseTitle(rawTitle, localTitle ? '' : src?.artist || '')
+        const metadata = {
+          title: parsedTitle,
+          artist: parsedArtist || 'Artista não informado',
+          album: localTitle ? '' : src?.album || '',
+        }
+        const metadataKey = `${metadata.artist}|${metadata.title}|${metadata.album}`
+        if (metadataKey !== lastTitleRef.current) {
+          lastTitleRef.current = metadataKey
+          setTrack(metadata)
+          setCover(DEFAULT_COVER)
+          const result = await fetchTrackInfo(metadata.artist, metadata.title)
+          if (lastTitleRef.current !== metadataKey) return
+          if (result) {
+            const resolved = {
+              ...metadata,
+              artist: metadata.artist === 'Artista não informado' ? result.artist : metadata.artist,
+              album: metadata.album || result.album,
+            }
+            setTrack(resolved)
+            setCover(result.cover)
+            if ('mediaSession' in navigator) {
+              navigator.mediaSession.metadata = new MediaMetadata({
+                title: resolved.title,
+                artist: resolved.artist,
+                album: resolved.album || 'Radio Sunset',
+                artwork: [{ src: result.cover, sizes: '600x600', type: 'image/jpeg' }],
+              })
+            }
+          }
+        }
+      } catch { setStatus('offline') }
+    }
+    poll(); timer = setInterval(poll, POLLING_INTERVAL)
+    return () => clearInterval(timer)
+  }, [])
+
+  async function fetchTrackInfo(artist, title) {
+    try {
+      const res = await fetch(`https://itunes.apple.com/search?term=${encodeURIComponent(artist + ' ' + title)}&media=music&limit=1`)
+      if (!res.ok) return null
+      const data = await res.json()
+      const item = data?.results?.[0]
+      if (!item) return null
+      return {
+        artist: item.artistName || artist,
+        album: item.collectionName || '',
+        cover: item.artworkUrl100 ? item.artworkUrl100.replace('100x100bb', '600x600bb') : DEFAULT_COVER,
+      }
+    } catch { return null }
+  }
+
+  async function fetchLocalTrackTitle() {
+    try {
+      const res = await fetch(`/tocando.txt?t=${Date.now()}`, { cache: 'no-store' })
+      if (!res.ok) return ''
+      return (await res.text()).replace(/^\uFEFF/, '').trim()
+    } catch { return '' }
+  }
+
+  useEffect(() => {
+    const c = canvasRef.current
+    if (!c) return
+    const ctx = c.getContext('2d')
+    let raf
+    const resize = () => {
+      const pixelRatio = window.devicePixelRatio || 1
+      const { height } = c.getBoundingClientRect()
+      c.width = Math.round(c.clientWidth * pixelRatio)
+      c.height = Math.round(height * pixelRatio)
+    }
+    const resizeObserver = new ResizeObserver(resize)
+    if (c.parentElement) resizeObserver.observe(c.parentElement)
+    resize()
+    window.addEventListener('resize', resize)
+    const draw = () => {
+      ctx.clearRect(0, 0, c.width, c.height)
+      const analyser = analyserRef.current
+      let data
+      if (analyser && playing) { data = new Uint8Array(analyser.frequencyBinCount); analyser.getByteFrequencyData(data) }
+      const average = data?.length
+        ? data.reduce((sum, value) => sum + value, 0) / (data.length * 255)
+        : 0
+      const bassCount = data?.length ? Math.max(1, Math.floor(data.length * 0.12)) : 0
+      const bass = bassCount ? data.slice(0, bassCount).reduce((sum, value) => sum + value, 0) / (bassCount * 255) : 0
+      const intensity = Math.min(1, average * 0.45 + bass * 0.55)
+      const smoothedIntensity = ambientIntensityRef.current += (intensity - ambientIntensityRef.current) * 0.12
+      if (ambientRef.current) {
+        ambientRef.current.style.setProperty('--audio-pulse', smoothedIntensity.toFixed(3))
+        ambientRef.current.style.setProperty('--audio-scale', (1.1 + smoothedIntensity * 0.05).toFixed(3))
+        ambientRef.current.style.setProperty('--audio-blur', `${80 - smoothedIntensity * 14}px`)
+        ambientRef.current.style.setProperty('--audio-opacity', (0.62 + smoothedIntensity * 0.16).toFixed(3))
+        ambientRef.current.style.setProperty('--smoke-opacity', (0.16 + smoothedIntensity * 0.22).toFixed(3))
+      }
+      const gradient = ctx.createLinearGradient(0, 0, c.width, 0)
+      gradient.addColorStop(0, '#00F0FF')
+      gradient.addColorStop(1, '#FF4FA3')
+      const points = Math.max(128, Math.ceil(c.width / 8))
+      const time = Date.now() / 350
+
+      const drawWave = (scale, phase, opacity) => {
+        ctx.beginPath()
+        ctx.moveTo(0, c.height)
+
+        for (let point = 0; point <= points; point++) {
+          const progress = point / points
+          const position = progress * c.width
+          let energy
+
+          if (data?.length) {
+            const sample = Math.min(data.length - 1, progress * (data.length - 1) + phase)
+            const lower = Math.floor(sample)
+            const upper = Math.min(data.length - 1, lower + 1)
+            const blend = sample - lower
+            energy = (data[lower] * (1 - blend) + data[upper] * blend) / 255
+          } else if (playing) {
+            energy = 0.2 + (Math.sin(time + progress * 12 + phase) * 0.5 + 0.5) * 0.3
+          } else {
+            energy = 0.015
+          }
+
+          const envelope = Math.sin(progress * Math.PI)
+          const ripple = playing ? Math.sin(time + progress * 22 + phase) * 0.06 : 0
+          const amplitude = c.height * Math.max(0.015, 0.06 + energy * 0.62 + ripple) * envelope * scale
+          ctx.lineTo(position, c.height - amplitude)
+        }
+
+        ctx.lineTo(c.width, c.height)
+        ctx.closePath()
+        ctx.globalAlpha = opacity
+        ctx.fillStyle = gradient
+        ctx.shadowBlur = opacity > 0.5 ? 14 : 4
+        ctx.shadowColor = '#FF4FA3'
+        ctx.fill()
+      }
+
+      drawWave(0.68, 5, 0.3)
+      drawWave(1, 0, 1)
+      ctx.globalAlpha = 1
+      ctx.shadowBlur = 0
+      raf = requestAnimationFrame(draw)
+    }
+    draw()
+    return () => {
+      cancelAnimationFrame(raf)
+      resizeObserver.disconnect()
+      window.removeEventListener('resize', resize)
+    }
+  }, [playing])
+
+  return (
+    <div
+      className="app-shell relative min-h-screen flex flex-col overflow-hidden"
+      style={{
+        '--accent-color': palette.accent,
+        '--accent-secondary': palette.secondary,
+        '--accent-tertiary': palette.tertiary,
+      }}
+    >
+      <div
+        ref={ambientRef}
+        className="ambient-background"
+        aria-hidden="true"
+      >
+        <div
+          className="ambient-background__art"
+          style={{ backgroundImage: `url("${cover || DEFAULT_COVER}")` }}
+        />
+        <div className="ambient-smoke ambient-smoke--one" />
+        <div className="ambient-smoke ambient-smoke--two" />
+        <div className="ambient-smoke ambient-smoke--three" />
+        <div className="ambient-background__shade" />
+      </div>
+      <div className="noise-overlay" aria-hidden="true" />
+      <div style={{ position: 'fixed', inset: 0, pointerEvents: 'none', zIndex: 0, opacity: 0.15, background: "url(\"data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 800 600'><g fill='%23000'><path d='M50 600 L60 100 Q62 60 70 40 L75 100 L80 600 Z'/><path d='M60 40 Q20 0 0 20 Q40 30 60 40 Z'/><path d='M70 40 Q110 0 140 20 Q90 30 70 40 Z'/></g></svg>\") center/cover" }} />
+
+      <header className="relative z-10 glass glass-chrome flex items-center justify-between px-6 py-3">
+        <div className="flex items-center gap-4">
+          <h1 className="font-display text-2xl tracking-tight text-white" style={{ textShadow: '2px 2px 0 #000' }}>
+            RADIO <span className="font-script text-3xl" style={{ color: '#FF4FA3', textShadow: '0 0 12px #FF4FA3, 0 0 24px #FF8A5B' }}>Sunset</span>
+          </h1>
+          <span className="flex items-center gap-1.5 text-xs font-bold text-white px-2.5 py-1 rounded-full" style={{ background: 'linear-gradient(90deg,#FF4FA3,#FF8A5B)' }}>
+            <span className="live-dot w-2 h-2 rounded-full bg-white inline-block" /> AO VIVO
+          </span>
+        </div>
+        <div className="flex items-center gap-6 text-sm">
+          <div className="flex items-center gap-2">
+            <span className="w-2 h-2 rounded-full live-dot" style={{ background: '#00F0FF' }} />
+            <span className="text-white/80">{listeners.toLocaleString()} ouvintes</span>
+          </div>
+          {bitrate && <span className="hidden md:inline text-white/50">{bitrate}</span>}
+          <span className="text-xs px-2 py-0.5 rounded-full" style={{ background: status === 'online' ? 'rgba(0,240,255,0.2)' : 'rgba(255,79,163,0.2)', color: status === 'online' ? '#00F0FF' : '#FF4FA3' }}>{status === 'online' ? 'Online' : 'Offline'}</span>
+        </div>
+      </header>
+
+      <main className="relative z-10 flex-1 min-h-0 grid grid-cols-1 md:grid-cols-[minmax(0,1fr)_minmax(0,1fr)] gap-4 p-4 overflow-hidden">
+        <section className="glass rounded-2xl p-6 flex flex-col items-center justify-center gap-4 overflow-hidden">
+          <div className="relative">
+            <div className="absolute inset-0 rounded-2xl blur-2xl opacity-60" style={{ background: `linear-gradient(135deg,${palette.accent},${palette.secondary})` }} />
+            <img src={cover} alt="cover" className="album-cover relative rounded-2xl object-cover shadow-2xl" />
+          </div>
+          <div className="text-center w-full">
+            <div className="w-full">
+              <h2 className="font-display text-2xl track-title">{track.title}</h2>
+            </div>
+            <p className="text-white/70 mt-1">{track.artist}</p>
+            <span className="inline-block mt-2 text-xs px-3 py-1 rounded-full font-semibold" style={{ background: 'rgba(139,61,255,0.3)', border: '1px solid #8B3DFF', color: '#c4a0ff' }}>
+              {track.album || (track.title === 'Metadados indisponíveis' ? 'Ao Vivo · sem metadados' : 'Ao Vivo')}
+            </span>
+          </div>
+        </section>
+
+        <LyricsPanel track={track} />
+      </main>
+
+      <footer className="relative z-10 glass glass-chrome">
+        <div className="flex items-center justify-center gap-6 py-3 px-4">
+          <button onClick={() => setMuted(!muted)} className="text-white/70 hover:text-white">
+            {muted ? <VolumeX size={20} /> : <Volume2 size={20} />}
+          </button>
+          <input type="range" min="0" max="1" step="0.01" value={muted ? 0 : volume} onChange={e => { setVolume(+e.target.value); setMuted(false) }} className="w-24 accent-pink-500" />
+          <button onClick={() => playing ? pause() : play()} disabled={loading} className="w-14 h-14 rounded-full flex items-center justify-center text-white shadow-lg disabled:opacity-60" style={{ background: 'linear-gradient(135deg,#FF4FA3,#FF8A5B)' }}>
+            {loading ? <Loader2 size={24} className="animate-spin" /> : playing ? <Pause size={24} /> : <Play size={24} />}
+          </button>
+          <button onClick={reconnect} className="text-white/70 hover:text-white"><RefreshCw size={20} /></button>
+          <button onClick={() => { navigator.clipboard?.writeText(window.location.href); setCopied(true); setTimeout(() => setCopied(false), 2000) }} className="text-white/70 hover:text-white">{copied ? <Check size={20} /> : <Share2 size={20} />}</button>
+        </div>
+        <canvas ref={canvasRef} className="audio-visualizer" />
+      </footer>
+    </div>
+  )
+}
